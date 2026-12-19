@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HTML5 Video Speed Controls
 // @namespace    https://github.com/mariayuno/html5-video-speed-control
-// @version      2.4
+// @version      2.5
 // @description  Simple keyboard controls for HTML5 video speed and frame-stepping
 // @author       lunagus, mariayuno
 // @license      MIT
@@ -89,7 +89,7 @@
     function applySavedSpeed(video) {
         const saved = loadSavedSpeed();
         if (saved === null || !video) return;
-        if (Math.abs(video.playbackRate - saved) > 0.001) video.playbackRate = saved;
+        if (Math.abs(video.playbackRate - saved) > 0.001) pushRate(video, saved);
     }
 
     // ─────────────────────────────────────────────
@@ -229,10 +229,19 @@
     //  Speed
     // ─────────────────────────────────────────────
 
+    // JW Player (and some others) own the rate and overwrite video.playbackRate; go through their API too
+    function pushRate(video, rate) {
+        video.playbackRate = rate;
+        try {
+            const jw = window.jwplayer && window.jwplayer();
+            if (jw && typeof jw.setPlaybackRate === 'function') jw.setPlaybackRate(rate);
+        } catch (_) {}
+    }
+
     function setSpeed(rate) {
         if (!activeVideo) return;
         currentSpeed = +Math.min(CONFIG.MAX_SPEED, Math.max(CONFIG.MIN_SPEED, rate)).toFixed(1);
-        activeVideo.playbackRate = currentSpeed;
+        pushRate(activeVideo, currentSpeed);
         saveSpeed(currentSpeed);
         updateUI();
         showTooltip(`Speed: ${currentSpeed.toFixed(1)}x`);
@@ -579,7 +588,7 @@
     // ─────────────────────────────────────────────
 
     // Installed immediately (document-start) so no early keypress or shadow root is missed
-    document.addEventListener('keydown', handleKey, true);
+    window.addEventListener('keydown', handleKey, true);
     watchRoot(document);
 
     function init() {
