@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HTML5 Video Speed Controls
 // @namespace    https://github.com/mariayuno/html5-video-speed-control
-// @version      2.5
+// @version      2.6
 // @description  Simple keyboard controls for HTML5 video speed and frame-stepping
 // @author       lunagus, mariayuno
 // @license      MIT
@@ -229,8 +229,29 @@
     //  Speed
     // ─────────────────────────────────────────────
 
-    // JW Player (and some others) own the rate and overwrite video.playbackRate; go through their API too
+    // Players like JW Player reset video.playbackRate right after we set it.
+    // Once the user picks a speed, ignore any other write to that video's playbackRate.
+    let lockedRate = null;
+    const _rateDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate');
+
+    function lockRate(video) {
+        if (video.__vscLocked || !_rateDesc) return;
+        video.__vscLocked = true;
+        try {
+            Object.defineProperty(video, 'playbackRate', {
+                configurable: true,
+                get() { return _rateDesc.get.call(video); },
+                set(v) {
+                    if (lockedRate !== null && Math.abs(v - lockedRate) > 0.001) return; // site tried to change it
+                    _rateDesc.set.call(video, v);
+                },
+            });
+        } catch (_) {}
+    }
+
     function pushRate(video, rate) {
+        lockedRate = rate;
+        lockRate(video);
         video.playbackRate = rate;
         try {
             const jw = window.jwplayer && window.jwplayer();
