@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         HTML5 Video Speed Controls
 // @namespace    https://github.com/mariayuno/html5-video-speed-control
-// @version      2.3
+// @version      2.4
 // @description  Simple keyboard controls for HTML5 video speed and frame-stepping
 // @author       lunagus, mariayuno
 // @license      MIT
 // @match        *://*/*
 // @grant        none
-// @run-at       document-end
+// @run-at       document-start
 // @updateURL    https://raw.githubusercontent.com/mariayuno/html5-video-speed-control/main/videospeedcontrols.user.js
 // @downloadURL  https://raw.githubusercontent.com/mariayuno/html5-video-speed-control/main/videospeedcontrols.user.js
 // ==/UserScript==
@@ -167,8 +167,27 @@
     //  Video detection
     // ─────────────────────────────────────────────
 
+    // Shadow roots created by the page (custom-element players hide <video> inside them)
+    const shadowRoots = new Set();
+    const _attachShadow = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init) {
+        const sr = _attachShadow.call(this, init);
+        shadowRoots.add(sr);
+        try { watchRoot(sr); } catch (_) {}
+        return sr;
+    };
+
+    function allVideos() {
+        const out = Array.from(document.querySelectorAll('video'));
+        for (const sr of shadowRoots) {
+            if (!sr.host || !sr.host.isConnected) { shadowRoots.delete(sr); continue; }
+            sr.querySelectorAll('video').forEach(v => out.push(v));
+        }
+        return out;
+    }
+
     function findBestVideo() {
-        const all = Array.from(document.querySelectorAll('video'));
+        const all = allVideos();
         if (!all.length) return null;
         if (all.length === 1) return all[0];
         const playing = all.find(v => !v.paused && v.readyState > 1);
@@ -454,39 +473,77 @@
 
     // ─────────────────────────────────────────────
     //  Keys
+    //  Players are often inside a cross-origin <iframe>, and keys only reach the
+    //  frame that has focus. If this frame has no video, relay the key to the
+    //  child frames via postMessage so shortcuts work wherever focus is.
     // ─────────────────────────────────────────────
 
-    function handleKey(e) {
-        const t = e.target;
-        if (t?.tagName === 'INPUT' || t?.tagName === 'TEXTAREA' || t?.isContentEditable) return;
-        if (e.ctrlKey || e.altKey || e.metaKey) return;
-        if (!activeVideo?.isConnected) updateActiveVideo();
-        if (!activeVideo) return;
+    const MSG_TAG = '__vsc_key__';
 
-        const key = e.key === '\\' ? '\\' : e.key.toLowerCase();
+    function normKey(k) { return k === '\\' ? '\\' : String(k).toLowerCase(); }
+
+    function isOurKey(key) {
         const K = CONFIG.KEYS;
-        let handled = true;
+        return key === K.SPEED_UP || key === K.SPEED_DOWN || key === K.RESET ||
+               K.CYCLE.includes(key) || key === K.FRAME_PREV || key === K.FRAME_NEXT;
+    }
 
+    function bigFrames() {
+        return Array.from(document.querySelectorAll('iframe')).filter(f => {
+            const r = f.getBoundingClientRect();
+            return r.width >= 300 && r.height >= 150 && f.contentWindow;
+        });
+    }
+
+    function relayToFrames(key) {
+        const frames = bigFrames();
+        frames.forEach(f => { try { f.contentWindow.postMessage({ [MSG_TAG]: key }, '*'); } catch (_) {} });
+        return frames.length > 0;
+    }
+
+    // Returns true if the key was consumed (acted on here or relayed)
+    function runKey(key) {
+        if (!isOurKey(key)) return false;
+        if (!activeVideo?.isConnected) updateActiveVideo();
+        if (!activeVideo) return relayToFrames(key);
+
+        const K = CONFIG.KEYS;
         if      (key === K.SPEED_UP)    setSpeed(currentSpeed + CONFIG.SPEED_STEP);
         else if (key === K.SPEED_DOWN)  setSpeed(currentSpeed - CONFIG.SPEED_STEP);
         else if (key === K.RESET)       { setSpeed(1.0); cycleIndex = 0; }
         else if (K.CYCLE.includes(key)) { cycleIndex = (cycleIndex + 1) % CONFIG.CYCLE_SPEEDS.length; setSpeed(CONFIG.CYCLE_SPEEDS[cycleIndex]); }
         else if (key === K.FRAME_PREV)  { stepFrame(activeVideo, -1); showTooltip('◄ Previous Frame'); }
         else if (key === K.FRAME_NEXT)  { stepFrame(activeVideo,  1); showTooltip('Next Frame ►'); }
-        else handled = false;
-
-        if (handled) { e.preventDefault(); e.stopPropagation(); }
+        return true;
     }
 
+    function handleKey(e) {
+        // composedPath()[0] sees through shadow DOM, where e.target is retargeted to the host
+        const t = (e.composedPath && e.composedPath()[0]) || e.target;
+        if (t?.tagName === 'INPUT' || t?.tagName === 'TEXTAREA' || t?.isContentEditable) return;
+        if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+        if (runKey(normKey(e.key))) {
+            e.preventDefault();
+            e.stopImmediatePropagation();   // beat the site's own hotkeys (e.g. S = Quick Access)
+        }
+    }
+
+    window.addEventListener('message', e => {
+        const k = e.data && e.data[MSG_TAG];
+        if (typeof k === 'string') runKey(k);
+    });
+
     // ─────────────────────────────────────────────
-    //  Init
+    //  Per-root listeners (document + every shadow root; media events
+    //  don't bubble out of a shadow root, so each one needs its own)
     // ─────────────────────────────────────────────
 
-    function init() {
-        updateActiveVideo();
-        document.addEventListener('keydown', handleKey, true);
+    function watchRoot(root) {
+        if (root.__vscWatched) return;
+        root.__vscWatched = true;
 
-        document.addEventListener('play', e => {
+        root.addEventListener('play', e => {
             if (!(e.target instanceof HTMLVideoElement)) return;
             const wasNew = e.target !== activeVideo;
             activeVideo = e.target;
@@ -496,22 +553,16 @@
         }, true);
 
         // Sites often reset playbackRate when new media loads; reapply the tab's speed
-        document.addEventListener('loadedmetadata', e => {
+        root.addEventListener('loadedmetadata', e => {
             if (e.target instanceof HTMLVideoElement) applySavedSpeed(e.target);
         }, true);
 
         // Keep UI in sync when the site (or anything else) changes the rate
-        document.addEventListener('ratechange', e => {
+        root.addEventListener('ratechange', e => {
             if (e.target === activeVideo) { currentSpeed = +activeVideo.playbackRate.toFixed(1); updateUI(); }
         }, true);
 
-        // Re-home UI into the fullscreen element (or back to body) on toggle
-        document.addEventListener('fullscreenchange', () => {
-            if (floatBtn?.isConnected) mountInRoot(floatBtn);
-            if (panel?.isConnected) mountInRoot(panel);
-            if (tooltipEl) { tooltipEl.remove(); tooltipEl = null; }
-        });
-
+        const observeTarget = root === document ? (document.documentElement || document) : root;
         new MutationObserver(mutations => {
             for (const m of mutations)
                 for (const node of m.addedNodes)
@@ -520,7 +571,30 @@
                         updateActiveVideo();
                         if (!floatBtn?.isConnected) setup();
                     }
-        }).observe(document.body || document.documentElement, { childList: true, subtree: true });
+        }).observe(observeTarget, { childList: true, subtree: true });
+    }
+
+    // ─────────────────────────────────────────────
+    //  Init
+    // ─────────────────────────────────────────────
+
+    // Installed immediately (document-start) so no early keypress or shadow root is missed
+    document.addEventListener('keydown', handleKey, true);
+    watchRoot(document);
+
+    function init() {
+        // Pick up any shadow roots that existed before our attachShadow hook
+        document.querySelectorAll('*').forEach(el => {
+            if (el.shadowRoot) { shadowRoots.add(el.shadowRoot); watchRoot(el.shadowRoot); }
+        });
+        updateActiveVideo();
+
+        // Re-home UI into the fullscreen element (or back to body) on toggle
+        document.addEventListener('fullscreenchange', () => {
+            if (floatBtn?.isConnected) mountInRoot(floatBtn);
+            if (panel?.isConnected) mountInRoot(panel);
+            if (tooltipEl) { tooltipEl.remove(); tooltipEl = null; }
+        });
 
         // Watchdog: if the site re-renders and drops our UI, bring it back
         setInterval(() => {
@@ -536,6 +610,8 @@
         if (activeVideo) setup();
     }
 
-    document.body ? init() : document.addEventListener('DOMContentLoaded', init);
+    document.readyState === 'loading'
+        ? document.addEventListener('DOMContentLoaded', init)
+        : init();
 
 })();
